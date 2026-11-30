@@ -2,8 +2,8 @@
 and write one compact JSON file per stock to data/c/<code>.json.
 
 Each file: {"code","name","d":[YYYY-MM-DD...],"o":[],"h":[],"l":[],"c":[],"v":[]}
-Prices are split-adjusted (not dividend-adjusted). The extra ~75 days before the
-1-year window let the page draw the 75-day moving average across the whole year.
+Prices are split-adjusted (not dividend-adjusted). The extra ~200 days before the
+1-year window let the page draw the 200-day moving average across the whole year.
 """
 import json
 import os
@@ -14,7 +14,7 @@ import yfinance as yf
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OUT = os.path.join(ROOT, "data", "c")
-KEEP = 330  # trading days kept (≈ 1 year + 75-day warm-up)
+KEEP = 460  # trading days kept (≈ 1 year + 200-day warm-up)
 
 
 def rnd(x):
