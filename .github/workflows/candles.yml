@@ -4,6 +4,8 @@ on:
   schedule:
     # 15:55 JST on weekdays (GitHub may start a few minutes late)
     - cron: "55 6 * * 1-5"
+    # backup run in case the first one is skipped
+    - cron: "20 7 * * 1-5"
   workflow_dispatch:
 
 permissions:
