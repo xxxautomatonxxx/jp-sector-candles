@@ -2,6 +2,9 @@
 # ルールは cowork_paper_trading_spec.md のとおり（② 下窓の寄り買い・③ VWAP 押し目買い）。
 #   python scripts/paper_compute.py            … まだ計算していない日を計算して days.csv / trades.csv に足す
 #   python scripts/paper_compute.py --rebuild  … 2026-12-03 から全部計算し直す
+# 資金（2026-12-09 に追加したルール）：元本 300万円 + 前日までの累計損益（②＋③、複利）をその日の資金とする。
+#   1回の金額（② 30万円・③ 20万円）は変えない。持っている金額の合計（買値×株数）が「資金＋その日の確定損益」を
+#   超えないように、② は窓の大きい順に、③ は買う時点で、入るだけの株数（100株単位）に減らす。0株なら見送り。
 # 出力：data/paper/days.csv・trades.csv（列は仕様書どおり）、data/paper/status.json（日ごとの状態・データの問題）
 import logging
 import math
@@ -14,7 +17,7 @@ import pandas as pd
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import paper_common as C  # noqa: E402
 from paper_bot.engine import Engine  # noqa: E402
-from paper_bot.market import Tick  # noqa: E402
+from paper_bot.market import Tick, tick_size  # noqa: E402
 
 DAYS = C.P / "days.csv"
 TRADES = C.P / "trades.csv"
@@ -23,6 +26,7 @@ DAY_COLS = ["date", "us_pct", "rule_day", "gap_trades", "gap_wins", "gap_pnl", "
             "vwap_watch", "gap_cum", "vwap_cum"]
 TRADE_COLS = ["date", "method", "symbol", "buy_time", "buy", "sell_time", "sell", "qty", "pnl", "ret_pct", "reason"]
 GAP, VWAP = "② 下窓の寄り買い", "③ VWAP 押し目買い"
+PRINCIPAL = 3_000_000                        # 元本
 # ③ の再生で、その日の最初の足（9:00）を使うか。仕様書は「その日の最初の足から」、C:\kabu_bot の再生は 9:05 から（9:00 の足を除く）
 FIRST_BAR = "09:05" if "--skip0900" in sys.argv else "09:00"
 
@@ -40,7 +44,7 @@ def us_move(day: str) -> float | None:
     return float(s.iloc[-1] / s.iloc[-2] - 1) if len(s) >= 2 else None
 
 
-def gap_trades(day: str) -> list[dict]:
+def gap_trades(day: str, cap: float) -> list[dict]:
     pn = C.panel(upto=day, n=25)
     O, Cl, V = pn["open"], pn["close"], pn["volume"]
     prev = Cl[Cl.index < day]
@@ -48,10 +52,14 @@ def gap_trades(day: str) -> list[dict]:
     o, c, pc = O.loc[day], Cl.loc[day], prev.iloc[-1]
     gap = o / pc - 1
     ok = (to20 >= 3e8) & (gap <= -0.03) & (o * 100 <= 300_000) & (o >= C.MIN_PRICE) & o.notna() & c.notna() & (o > 0)
-    out = []
+    out, room = [], cap
     for code in gap[ok].sort_values().head(10).index:
         op, cl = float(o[code]), float(c[code])
-        sh = int(300_000 // (op * 100)) * 100
+        sh = min(int(300_000 // (op * 100)), int(room // (op * 100))) * 100     # 資金に入るだけ
+        if sh <= 0:
+            print(f"   ② {code} 資金が足りないので見送り（残り {room:,.0f} 円）")
+            continue
+        room -= sh * op
         r = cl - op - tick2(op) - tick2(cl)
         out.append({"date": day, "method": GAP, "symbol": code, "buy_time": "09:00", "buy": op, "sell_time": "15:30",
                     "sell": cl, "qty": sh, "pnl": round(sh * r), "ret_pct": round(r / op * 100, 3),
@@ -76,10 +84,23 @@ def replay_ticks(bars: pd.DataFrame, day: str) -> list[Tick]:
     return ev
 
 
-def vwap_trades(day: str, watch: list[str]) -> list[dict]:
+def vwap_trades(day: str, watch: list[str], cap: float, gap_cost: float) -> list[dict]:
     bars = pd.read_csv(C.M5 / f"{day}.csv", dtype={"code": str, "time": str})
     bars = bars[bars["code"].isin(watch)]
     eng = Engine(watch, mode="paper")
+    allow = eng.risk.allow_buy
+
+    def allow_with_cash(symbol: str, price: float, open_positions: int):
+        ok, qty, why = allow(symbol, price, open_positions)
+        if not ok:
+            return ok, qty, why
+        fill = price + tick_size(price)
+        held = sum(p.price * p.qty for p in eng.broker.positions.values())
+        room = cap + eng.risk.realized_pnl - gap_cost - held           # 資金＋その日の確定損益 − 持っている金額
+        q = min(qty, int(room // (fill * 100)) * 100)
+        return (True, q, "") if q > 0 else (False, 0, f"資金が足りない（残り {room:,.0f} 円）")
+
+    eng.risk.allow_buy = allow_with_cash
     for tk in replay_ticks(bars, day):
         eng.on_tick(tk)
     for s in list(eng.broker.positions):                      # その日の最後まで持っていたら最後の時価で売る
@@ -92,6 +113,16 @@ def vwap_trades(day: str, watch: list[str]) -> list[dict]:
                     "buy": t["buy"], "sell_time": t["sell_time"].strftime("%H:%M"), "sell": t["sell"], "qty": t["qty"],
                     "pnl": round(t["pnl"]), "ret_pct": round((t["sell"] / t["buy"] - 1) * 100, 3), "reason": t["reason"]})
     return out
+
+
+def max_held(v: list[dict]) -> float:
+    """③ の同時保有金額の最大（同じ時刻は売りを先に数える）"""
+    ev = sorted([(x["buy_time"], 1, x["buy"] * x["qty"]) for x in v] + [(x["sell_time"], 0, -x["buy"] * x["qty"]) for x in v])
+    cur = mx = 0.0
+    for _, _, a in ev:
+        cur += a
+        mx = max(mx, cur)
+    return mx
 
 
 def ready(day: str, fetch: dict) -> str | None:
@@ -152,13 +183,18 @@ def main() -> None:
         us = us_move(day)
         rule = us <= -0.01
         watch = fetch["m5"][day]["watch"]
-        g, v = gap_trades(day), vwap_trades(day, watch)
+        cap = PRINCIPAL + pd.to_numeric(days["gap_pnl"]).sum() + pd.to_numeric(days["vwap_pnl"]).sum() \
+            + sum(x["gap_pnl"] + x["vwap_pnl"] for x in new_days)
+        g = gap_trades(day, cap)
+        gap_cost = sum(x["buy"] * x["qty"] for x in g)
+        v = vwap_trades(day, watch, cap, gap_cost)
         new_trades += g + v
         new_days.append({"date": day, "us_pct": round(us * 100, 2), "rule_day": "取引する日" if rule else "取引しない日（参考）",
                          "gap_trades": len(g), "gap_wins": sum(x["pnl"] > 0 for x in g), "gap_pnl": sum(x["pnl"] for x in g),
                          "vwap_trades": len(v), "vwap_wins": sum(x["pnl"] > 0 for x in v), "vwap_pnl": sum(x["pnl"] for x in v),
                          "vwap_watch": " ".join(watch)})
-        status[day] = {"state": "確定", "note": f"{now:%Y-%m-%d %H:%M} に計算", "first_bar": FIRST_BAR}
+        status[day] = {"state": "確定", "note": f"{now:%Y-%m-%d %H:%M} に計算", "first_bar": FIRST_BAR,
+                       "capital": round(cap), "max_held": round(gap_cost + max_held(v))}
         print(f"{day}: S&P500 {us * 100:+.2f}% / ② {len(g)}件 {sum(x['pnl'] for x in g):+,}円 / ③ {len(v)}件 {sum(x['pnl'] for x in v):+,}円")
         for x in g + v:
             print(f"   {x['method'][:1]} {x['symbol']} {x['buy_time']} {x['buy']} → {x['sell_time']} {x['sell']} {x['qty']}株 {x['pnl']:+,} {x['reason']}")
