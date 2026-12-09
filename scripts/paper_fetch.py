@@ -128,7 +128,7 @@ def main() -> None:
         done = set()
     today = C.now_jst().date().isoformat()
     have = set(C.daily_dates())
-    limit = (C.now_jst().date() - timedelta(days=28)).isoformat()     # 1分足は約30日前まで
+    limit = (C.now_jst().date() - timedelta(days=29)).isoformat()     # 1分足は約30日前まで
     for day in C.weekdays(max(C.START, limit), today):
         if day in done or day not in have:
             continue

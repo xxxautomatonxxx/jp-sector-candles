@@ -18,7 +18,7 @@ M5 = P / "m5"
 M1 = P / "m1"
 GSPC = P / "gspc.csv"
 FETCH_STATUS = P / "fetch_status.json"
-START = "2026-12-03"
+START = "2026-11-10"          # 2026-12-09 に、1分足を遡れる最初の日（約30日前）へ早めた
 JST = timezone(timedelta(hours=9))
 MIN_PRICE = 300
 

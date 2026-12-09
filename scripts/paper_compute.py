@@ -1,7 +1,7 @@
 # 毎日の仮想取引（紙トレード）を、data/paper/ にためたデータから計算する。ネットにはつながない。注文は出さない。
 # ルールは cowork_paper_trading_spec.md のとおり（仕様書の ② ③ を ① 下窓の寄り買い・② VWAP 押し目買い と呼ぶ）。
 #   python scripts/paper_compute.py            … まだ計算していない日を計算して days.csv / trades.csv に足す
-#   python scripts/paper_compute.py --rebuild  … 2026-12-03 から全部計算し直す
+#   python scripts/paper_compute.py --rebuild  … 開始日（paper_common.START）から全部計算し直す
 # 資金（2026-12-09 に追加したルール）：元本 300万円 + 前日までの累計損益（①＋②、複利）をその日の資金とする。
 #   1回の金額（① 30万円・② 20万円）は変えない。持っている金額の合計（買値×株数）が「資金＋その日の確定損益」を
 #   超えないように、① は窓の大きい順に、② は買う時点で、入るだけの株数（100株単位）に減らす。0株なら見送り。
