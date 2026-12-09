@@ -80,7 +80,7 @@ def fetch_daily(status: dict) -> None:
 
 
 def fetch_gspc(status: dict) -> None:
-    df, failed = _download(["^GSPC"], period="1mo", interval="1d")
+    df, failed = _download(["^GSPC"], period="3mo", interval="1d")
     if failed or df.empty:
         status["gspc_failed"] = True
         return
