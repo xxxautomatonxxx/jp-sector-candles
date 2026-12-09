@@ -24,8 +24,8 @@ TRADES = C.P / "trades.csv"
 STATUS = C.P / "status.json"
 DAY_COLS = ["date", "us_pct", "rule_day", "gap_trades", "gap_wins", "gap_pnl", "vwap_trades", "vwap_wins", "vwap_pnl",
             "vwap_watch", "gap_cum", "vwap_cum"]
-TRADE_COLS = ["date", "method", "symbol", "buy_time", "buy", "sell_time", "sell", "qty", "pnl", "ret_pct", "reason"]
-GAP, VWAP = "② 下窓の寄り買い", "③ VWAP 押し目買い"
+TRADE_COLS = ["date", "method", "symbol", "buy_time", "buy", "sell_time", "sell", "qty", "pnl", "ret_pct", "reason", "name", "sector"]   # 社名・セクター（33業種）は universe.csv から
+GAP, VWAP = "① 下窓の寄り買い", "② VWAP 押し目買い"     # 仕様書の ② ③ を、2026-12-09 に ① ② と呼び直した
 PRINCIPAL = 3_000_000                        # 元本
 # ③ の再生で、その日の最初の足（9:00）を使うか。仕様書は「その日の最初の足から」、C:\kabu_bot の再生は 9:05 から（9:00 の足を除く）
 FIRST_BAR = "09:05" if "--skip0900" in sys.argv else "09:00"
@@ -204,6 +204,10 @@ def main() -> None:
     days = days.sort_values("date").reset_index(drop=True)
     for k in ["gap", "vwap"]:
         days[f"{k}_cum"] = pd.to_numeric(days[f"{k}_pnl"]).cumsum().astype("Int64")
+    trades["method"] = trades["method"].replace({"② 下窓の寄り買い": GAP, "③ VWAP 押し目買い": VWAP})
+    uni = pd.read_csv(C.P / "universe.csv", dtype=str).set_index("code")
+    trades["name"] = trades["symbol"].map(uni["name"])
+    trades["sector"] = trades["symbol"].map(uni["sector33"])
     trades = trades.sort_values(["date"], kind="stable")
     days[DAY_COLS].to_csv(DAYS, index=False)
     trades[TRADE_COLS].to_csv(TRADES, index=False)
