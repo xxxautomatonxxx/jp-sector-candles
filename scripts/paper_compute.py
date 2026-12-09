@@ -1,10 +1,10 @@
 # 毎日の仮想取引（紙トレード）を、data/paper/ にためたデータから計算する。ネットにはつながない。注文は出さない。
-# ルールは cowork_paper_trading_spec.md のとおり（② 下窓の寄り買い・③ VWAP 押し目買い）。
+# ルールは cowork_paper_trading_spec.md のとおり（仕様書の ② ③ を ① 下窓の寄り買い・② VWAP 押し目買い と呼ぶ）。
 #   python scripts/paper_compute.py            … まだ計算していない日を計算して days.csv / trades.csv に足す
 #   python scripts/paper_compute.py --rebuild  … 2026-12-03 から全部計算し直す
-# 資金（2026-12-09 に追加したルール）：元本 300万円 + 前日までの累計損益（②＋③、複利）をその日の資金とする。
-#   1回の金額（② 30万円・③ 20万円）は変えない。持っている金額の合計（買値×株数）が「資金＋その日の確定損益」を
-#   超えないように、② は窓の大きい順に、③ は買う時点で、入るだけの株数（100株単位）に減らす。0株なら見送り。
+# 資金（2026-12-09 に追加したルール）：元本 300万円 + 前日までの累計損益（①＋②、複利）をその日の資金とする。
+#   1回の金額（① 30万円・② 20万円）は変えない。持っている金額の合計（買値×株数）が「資金＋その日の確定損益」を
+#   超えないように、① は窓の大きい順に、② は買う時点で、入るだけの株数（100株単位）に減らす。0株なら見送り。
 # 出力：data/paper/days.csv・trades.csv（列は仕様書どおり）、data/paper/status.json（日ごとの状態・データの問題）
 import logging
 import math
@@ -27,14 +27,14 @@ DAY_COLS = ["date", "us_pct", "rule_day", "gap_trades", "gap_wins", "gap_pnl", "
 TRADE_COLS = ["date", "method", "symbol", "buy_time", "buy", "sell_time", "sell", "qty", "pnl", "ret_pct", "reason", "name", "sector"]   # 社名・セクター（33業種）は universe.csv から
 GAP, VWAP = "① 下窓の寄り買い", "② VWAP 押し目買い"     # 仕様書の ② ③ を、2026-12-09 に ① ② と呼び直した
 PRINCIPAL = 3_000_000                        # 元本
-# ③ の再生で、その日の最初の足（9:00）を使うか。仕様書は「その日の最初の足から」、C:\kabu_bot の再生は 9:05 から（9:00 の足を除く）
+# ② の再生で、その日の最初の足（9:00）を使うか。仕様書は「その日の最初の足から」、C:\kabu_bot の再生は 9:05 から（9:00 の足を除く）
 FIRST_BAR = "09:05" if "--skip0900" in sys.argv else "09:00"
 
 logging.getLogger("bot").setLevel(logging.WARNING)
 
 
 def tick2(p: float) -> float:
-    """② 用の呼値：3,000円以下 1円、3,000円超 5円、5,000円超 10円、30,000円超 50円、50,000円超 100円"""
+    """① 用の呼値：3,000円以下 1円、3,000円超 5円、5,000円超 10円、30,000円超 50円、50,000円超 100円"""
     return 1 if p <= 3_000 else 5 if p <= 5_000 else 10 if p <= 30_000 else 50 if p <= 50_000 else 100
 
 
@@ -57,7 +57,7 @@ def gap_trades(day: str, cap: float) -> list[dict]:
         op, cl = float(o[code]), float(c[code])
         sh = min(int(300_000 // (op * 100)), int(room // (op * 100))) * 100     # 資金に入るだけ
         if sh <= 0:
-            print(f"   ② {code} 資金が足りないので見送り（残り {room:,.0f} 円）")
+            print(f"   ① {code} 資金が足りないので見送り（残り {room:,.0f} 円）")
             continue
         room -= sh * op
         r = cl - op - tick2(op) - tick2(cl)
@@ -68,7 +68,8 @@ def gap_trades(day: str, cap: float) -> list[dict]:
 
 
 def replay_ticks(bars: pd.DataFrame, day: str) -> list[Tick]:
-    """5分足1本を4つの時価に分ける（陽線 始→安→高→終、陰線 始→高→安→終）。時刻は足の開始 +0:01/1:11/2:21/3:31、出来高は4等分を累計"""
+    """1分足1本を4つの時価に分ける（陽線 始→安→高→終、陰線 始→高→安→終）。時刻は足の開始 +0:01/0:16/0:31/0:46、出来高は4等分を累計。
+    ボットはこの時価から5分足と VWAP を自分で作って判断する（2026-12-09 に5分足の再生から1分足の再生に変更）"""
     ev = []
     for s, b in bars.groupby("code", sort=False):
         b = b[b["time"] >= FIRST_BAR].sort_values("time")
@@ -79,13 +80,13 @@ def replay_ticks(bars: pd.DataFrame, day: str) -> list[Tick]:
                   [r["open"], r["high"], r["low"], r["close"]]
             for k, p in enumerate(seq):
                 cum += r["volume"] / 4
-                ev.append(Tick(s, t0 + timedelta(minutes=k, seconds=10 * k + 1), float(p), cum))
+                ev.append(Tick(s, t0 + timedelta(seconds=15 * k + 1), float(p), cum))
     ev.sort(key=lambda x: x.time)
     return ev
 
 
 def vwap_trades(day: str, watch: list[str], cap: float, gap_cost: float) -> list[dict]:
-    bars = pd.read_csv(C.M5 / f"{day}.csv", dtype={"code": str, "time": str})
+    bars = pd.read_csv(C.M1 / f"{day}.csv", dtype={"code": str, "time": str})
     bars = bars[bars["code"].isin(watch)]
     eng = Engine(watch, mode="paper")
     allow = eng.risk.allow_buy
@@ -116,7 +117,7 @@ def vwap_trades(day: str, watch: list[str], cap: float, gap_cost: float) -> list
 
 
 def max_held(v: list[dict]) -> float:
-    """③ の同時保有金額の最大（同じ時刻は売りを先に数える）"""
+    """② の同時保有金額の最大（同じ時刻は売りを先に数える）"""
     ev = sorted([(x["buy_time"], 1, x["buy"] * x["qty"]) for x in v] + [(x["sell_time"], 0, -x["buy"] * x["qty"]) for x in v])
     cur = mx = 0.0
     for _, _, a in ev:
@@ -141,15 +142,15 @@ def ready(day: str, fetch: dict) -> str | None:
         return f"日足の取得に失敗した銘柄があります：{' '.join(fetch['daily_failed'][:20])}"
     if fetch.get("gspc_failed") or us_move(day) is None:
         return "S&P500 の終値が取れていません"
-    m = fetch.get("m5", {}).get(day)
+    m = fetch.get("m1", {}).get(day)
     if not m:
-        return "5分足をまだ取得していません"
+        return "1分足をまだ取得していません"
     if m["failed"]:
-        return f"5分足の取得に失敗した銘柄があります：{' '.join(m['failed'])}"
+        return f"1分足の取得に失敗した銘柄があります：{' '.join(m['failed'])}"
     if not m["last_bar"] or m["last_bar"] < "15:00":
-        return f"5分足が最後までそろっていません（最後の足 {m['last_bar']}）"
+        return f"1分足が最後までそろっていません（最後の足 {m['last_bar']}）"
     if m["watch"] != C.screen(day):
-        return "監視銘柄が日足の更新で変わったので、5分足を取り直します"
+        return "監視銘柄が日足の更新で変わったので、1分足を取り直します"
     return None
 
 
@@ -182,7 +183,7 @@ def main() -> None:
             continue
         us = us_move(day)
         rule = us <= -0.01
-        watch = fetch["m5"][day]["watch"]
+        watch = fetch["m1"][day]["watch"]
         cap = PRINCIPAL + pd.to_numeric(days["gap_pnl"]).sum() + pd.to_numeric(days["vwap_pnl"]).sum() \
             + sum(x["gap_pnl"] + x["vwap_pnl"] for x in new_days)
         g = gap_trades(day, cap)
@@ -195,7 +196,7 @@ def main() -> None:
                          "vwap_watch": " ".join(watch)})
         status[day] = {"state": "確定", "note": f"{now:%Y-%m-%d %H:%M} に計算", "first_bar": FIRST_BAR,
                        "capital": round(cap), "max_held": round(gap_cost + max_held(v))}
-        print(f"{day}: S&P500 {us * 100:+.2f}% / ② {len(g)}件 {sum(x['pnl'] for x in g):+,}円 / ③ {len(v)}件 {sum(x['pnl'] for x in v):+,}円")
+        print(f"{day}: S&P500 {us * 100:+.2f}% / ① {len(g)}件 {sum(x['pnl'] for x in g):+,}円 / ② {len(v)}件 {sum(x['pnl'] for x in v):+,}円")
         for x in g + v:
             print(f"   {x['method'][:1]} {x['symbol']} {x['buy_time']} {x['buy']} → {x['sell_time']} {x['sell']} {x['qty']}株 {x['pnl']:+,} {x['reason']}")
     if new_days:

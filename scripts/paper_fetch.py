@@ -1,7 +1,8 @@
 # 毎日の仮想取引（紙トレード）用のデータを yfinance から取得して data/paper/ にためる。注文は出さない。
 #   1. 全銘柄（universe.csv）の日足 約3か月 → data/paper/daily/<日付>.csv（取れた銘柄だけ上書き。取れなかった銘柄は前の値を残す）
 #   2. S&P500（^GSPC）の終値 → data/paper/gspc.csv
-#   3. まだ計算していない日ごとに、③ の監視15銘柄を前日までの日足で決めて、その日の5分足 → data/paper/m5/<日付>.csv
+#   3. まだ計算していない日ごとに、② の監視15銘柄を前日までの日足で決めて、その日の1分足 → data/paper/m1/<日付>.csv
+#      （2026-12-09 に5分足から1分足に変更。yfinance の1分足は直近約30日分まで）
 # 失敗（Failed downloads / Too Many Requests など）は数回やり直し、残った失敗は fetch_status.json に書く。
 import sys
 import time
@@ -92,10 +93,10 @@ def fetch_gspc(status: dict) -> None:
     status["gspc_failed"] = False
 
 
-def fetch_m5(day: str, status: dict) -> None:
+def fetch_m1(day: str, status: dict) -> None:
     watch = C.screen(day)
     nxt = (date.fromisoformat(day) + timedelta(days=1)).isoformat()
-    df, failed = _download([f"{s}.T" for s in watch], start=day, end=nxt, interval="5m")
+    df, failed = _download([f"{s}.T" for s in watch], start=day, end=nxt, interval="1m")
     rows = []
     for s in watch:
         t = f"{s}.T"
@@ -106,15 +107,15 @@ def fetch_m5(day: str, status: dict) -> None:
         b = b[b.index.normalize() == pd.Timestamp(day)]
         for ts, r in b.iterrows():
             rows.append([s, ts.strftime("%H:%M"), r["open"], r["high"], r["low"], r["close"], r["volume"]])
-    C.M5.mkdir(parents=True, exist_ok=True)
+    C.M1.mkdir(parents=True, exist_ok=True)
     out = pd.DataFrame(rows, columns=["code", "time", "open", "high", "low", "close", "volume"])
     last = out["time"].max() if len(out) else None
     st = {"watch": watch, "failed": [t[:-2] for t in failed], "last_bar": last,
           "fetched_at": C.now_jst().strftime("%Y-%m-%d %H:%M")}
     if len(out):
-        out.to_csv(C.M5 / f"{day}.csv", index=False, float_format="%.10g")
-    status.setdefault("m5", {})[day] = st
-    print(f"  5分足 {day}: 監視 {' '.join(watch)} / 失敗 {st['failed']} / 最後の足 {last}")
+        out.to_csv(C.M1 / f"{day}.csv", index=False, float_format="%.10g")
+    status.setdefault("m1", {})[day] = st
+    print(f"  1分足 {day}: 監視 {' '.join(watch)} / 失敗 {st['failed']} / 最後の足 {last}")
 
 
 def main() -> None:
@@ -127,15 +128,15 @@ def main() -> None:
         done = set()
     today = C.now_jst().date().isoformat()
     have = set(C.daily_dates())
-    limit = (C.now_jst().date() - timedelta(days=58)).isoformat()     # 5分足は約60日前まで
+    limit = (C.now_jst().date() - timedelta(days=28)).isoformat()     # 1分足は約30日前まで
     for day in C.weekdays(max(C.START, limit), today):
         if day in done or day not in have:
             continue
-        old = status.get("m5", {}).get(day)
-        if old and not old["failed"] and old["last_bar"] and old["last_bar"] >= "15:00" and (C.M5 / f"{day}.csv").exists() \
+        old = status.get("m1", {}).get(day)
+        if old and not old["failed"] and old["last_bar"] and old["last_bar"] >= "15:00" and (C.M1 / f"{day}.csv").exists() \
                 and old["watch"] == C.screen(day) and "--all" not in sys.argv:
             continue                                         # 取得済み
-        fetch_m5(day, status)
+        fetch_m1(day, status)
     C.save_json(C.FETCH_STATUS, status)
     print(f"日足の取得失敗：{status.get('daily_failed')} / データなし：{len(status.get('daily_nodata', []))} 銘柄")
 

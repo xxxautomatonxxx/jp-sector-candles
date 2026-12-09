@@ -1,7 +1,8 @@
 # 毎日の仮想取引（紙トレード）で、取得と計算が共通に使う部分。
 #   data/paper/universe.csv      … 対象：東証プライムの内国株（C:\kabu_bot\backtest\data\universe.csv と同じ）
 #   data/paper/daily/<日付>.csv  … その日の全銘柄の日足（code,open,high,low,close,volume）
-#   data/paper/m5/<日付>.csv     … その日の ③ 監視15銘柄の5分足（code,time,open,high,low,close,volume。時刻は日本時間の足の開始）
+#   data/paper/m1/<日付>.csv     … その日の ② 監視15銘柄の1分足（code,time,open,high,low,close,volume。時刻は日本時間の足の開始）
+#   data/paper/m5/<日付>.csv     … 2026-12-09 まで使っていた5分足（今は取得しない。参考に残している）
 #   data/paper/gspc.csv          … S&P500（^GSPC）の終値（date,close）
 #   data/paper/fetch_status.json … 取得の記録（失敗した銘柄・日）
 import json
@@ -14,6 +15,7 @@ ROOT = Path(__file__).resolve().parent.parent
 P = ROOT / "data" / "paper"
 DAILY = P / "daily"
 M5 = P / "m5"
+M1 = P / "m1"
 GSPC = P / "gspc.csv"
 FETCH_STATUS = P / "fetch_status.json"
 START = "2026-12-03"
