@@ -1,0 +1,53 @@
+name: Paper trading (daily)
+
+# 毎日の仮想取引（紙トレード）：yfinance から日足・5分足を取って data/paper/ にため、② ③ を計算する。注文は出さない。
+# 日本株の日足は引け後すぐに出ない日があるので、夕方〜夜に数回と翌朝にも動かす（計算済みの日はやり直さない）。
+on:
+  schedule:
+    - cron: "5 7 * * 1-5"     # 16:05 JST
+    - cron: "35 8 * * 1-5"    # 17:35 JST
+    - cron: "35 10 * * 1-5"   # 19:35 JST
+    - cron: "35 13 * * 1-5"   # 22:35 JST
+    - cron: "35 22 * * 1-5"   # 翌朝 7:35 JST（火〜土）
+  workflow_dispatch:
+    inputs:
+      args:
+        description: "paper_compute.py に渡す引数（例：--rebuild）"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+concurrency:
+  group: paper
+  cancel-in-progress: false
+
+jobs:
+  paper:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install "yfinance>=0.2.54"
+      - run: python scripts/paper_fetch.py
+        env:
+          TZ: Asia/Tokyo
+      - run: python scripts/paper_compute.py ${{ github.event.inputs.args }}
+        env:
+          TZ: Asia/Tokyo
+      - name: Commit data
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898699+github-actions[bot]@users.noreply.github.com"
+          git add data/paper
+          if git diff --cached --quiet; then echo "no changes"; exit 0; fi
+          git commit -m "data: paper trading $(TZ=Asia/Tokyo date +%F)"
+          for i in 1 2 3 4 5; do
+            git pull --rebase origin main && git push && exit 0
+            sleep 15
+          done
+          exit 1

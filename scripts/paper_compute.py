@@ -1,0 +1,175 @@
+# 毎日の仮想取引（紙トレード）を、data/paper/ にためたデータから計算する。ネットにはつながない。注文は出さない。
+# ルールは cowork_paper_trading_spec.md のとおり（② 下窓の寄り買い・③ VWAP 押し目買い）。
+#   python scripts/paper_compute.py            … まだ計算していない日を計算して days.csv / trades.csv に足す
+#   python scripts/paper_compute.py --rebuild  … 2026-12-03 から全部計算し直す
+# 出力：data/paper/days.csv・trades.csv（列は仕様書どおり）、data/paper/status.json（日ごとの状態・データの問題）
+import logging
+import math
+import sys
+from datetime import datetime, timedelta
+from pathlib import Path
+
+import pandas as pd
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import paper_common as C  # noqa: E402
+from paper_bot.engine import Engine  # noqa: E402
+from paper_bot.market import Tick  # noqa: E402
+
+DAYS = C.P / "days.csv"
+TRADES = C.P / "trades.csv"
+STATUS = C.P / "status.json"
+DAY_COLS = ["date", "us_pct", "rule_day", "gap_trades", "gap_wins", "gap_pnl", "vwap_trades", "vwap_wins", "vwap_pnl",
+            "vwap_watch", "gap_cum", "vwap_cum"]
+TRADE_COLS = ["date", "method", "symbol", "buy_time", "buy", "sell_time", "sell", "qty", "pnl", "ret_pct", "reason"]
+GAP, VWAP = "② 下窓の寄り買い", "③ VWAP 押し目買い"
+# ③ の再生で、その日の最初の足（9:00）を使うか。仕様書は「その日の最初の足から」、C:\kabu_bot の再生は 9:05 から（9:00 の足を除く）
+FIRST_BAR = "09:05" if "--skip0900" in sys.argv else "09:00"
+
+logging.getLogger("bot").setLevel(logging.WARNING)
+
+
+def tick2(p: float) -> float:
+    """② 用の呼値：3,000円以下 1円、3,000円超 5円、5,000円超 10円、30,000円超 50円、50,000円超 100円"""
+    return 1 if p <= 3_000 else 5 if p <= 5_000 else 10 if p <= 30_000 else 50 if p <= 50_000 else 100
+
+
+def us_move(day: str) -> float | None:
+    s = pd.read_csv(C.GSPC, dtype={"date": str})
+    s = s[s["date"] < day]["close"]
+    return float(s.iloc[-1] / s.iloc[-2] - 1) if len(s) >= 2 else None
+
+
+def gap_trades(day: str) -> list[dict]:
+    pn = C.panel(upto=day, n=25)
+    O, Cl, V = pn["open"], pn["close"], pn["volume"]
+    prev = Cl[Cl.index < day]
+    to20 = (prev * V.loc[prev.index]).where(V.loc[prev.index] > 0).tail(20).mean()
+    o, c, pc = O.loc[day], Cl.loc[day], prev.iloc[-1]
+    gap = o / pc - 1
+    ok = (to20 >= 3e8) & (gap <= -0.03) & (o * 100 <= 300_000) & (o >= C.MIN_PRICE) & o.notna() & c.notna() & (o > 0)
+    out = []
+    for code in gap[ok].sort_values().head(10).index:
+        op, cl = float(o[code]), float(c[code])
+        sh = int(300_000 // (op * 100)) * 100
+        r = cl - op - tick2(op) - tick2(cl)
+        out.append({"date": day, "method": GAP, "symbol": code, "buy_time": "09:00", "buy": op, "sell_time": "15:30",
+                    "sell": cl, "qty": sh, "pnl": round(sh * r), "ret_pct": round(r / op * 100, 3),
+                    "reason": f"窓 {gap[code] * 100:+.1f}%・大引けで売り".replace("+", "")})
+    return out
+
+
+def replay_ticks(bars: pd.DataFrame, day: str) -> list[Tick]:
+    """5分足1本を4つの時価に分ける（陽線 始→安→高→終、陰線 始→高→安→終）。時刻は足の開始 +0:01/1:11/2:21/3:31、出来高は4等分を累計"""
+    ev = []
+    for s, b in bars.groupby("code", sort=False):
+        b = b[b["time"] >= FIRST_BAR].sort_values("time")
+        cum = 0.0
+        for _, r in b.iterrows():
+            t0 = datetime.fromisoformat(f"{day} {r['time']}")
+            seq = [r["open"], r["low"], r["high"], r["close"]] if r["close"] >= r["open"] else \
+                  [r["open"], r["high"], r["low"], r["close"]]
+            for k, p in enumerate(seq):
+                cum += r["volume"] / 4
+                ev.append(Tick(s, t0 + timedelta(minutes=k, seconds=10 * k + 1), float(p), cum))
+    ev.sort(key=lambda x: x.time)
+    return ev
+
+
+def vwap_trades(day: str, watch: list[str]) -> list[dict]:
+    bars = pd.read_csv(C.M5 / f"{day}.csv", dtype={"code": str, "time": str})
+    bars = bars[bars["code"].isin(watch)]
+    eng = Engine(watch, mode="paper")
+    for tk in replay_ticks(bars, day):
+        eng.on_tick(tk)
+    for s in list(eng.broker.positions):                      # その日の最後まで持っていたら最後の時価で売る
+        p = eng.last_price[s]
+        pnl = eng.broker.sell_market(s, p, eng.broker.positions[s].time, "引け（最後の時価）")
+        eng.risk.on_close(pnl)
+    out = []
+    for t in eng.broker.trades:
+        out.append({"date": day, "method": VWAP, "symbol": t["symbol"], "buy_time": t["buy_time"].strftime("%H:%M"),
+                    "buy": t["buy"], "sell_time": t["sell_time"].strftime("%H:%M"), "sell": t["sell"], "qty": t["qty"],
+                    "pnl": round(t["pnl"]), "ret_pct": round((t["sell"] / t["buy"] - 1) * 100, 3), "reason": t["reason"]})
+    return out
+
+
+def ready(day: str, fetch: dict) -> str | None:
+    """計算してよいか。だめなら理由を返す"""
+    have = C.daily_dates()
+    if day not in have:
+        return "その日の日足がまだありません"
+    prev = [d for d in have if d < day]
+    if not prev:
+        return "前営業日の日足がありません"
+    n_day = C.read_daily(day)["close"].notna().sum()
+    n_prev = C.read_daily(prev[-1])["close"].notna().sum()
+    if n_day < 0.97 * n_prev:
+        return f"その日の日足がそろっていません（{n_day} / 前営業日 {n_prev} 銘柄）"
+    if fetch.get("daily_failed"):
+        return f"日足の取得に失敗した銘柄があります：{' '.join(fetch['daily_failed'][:20])}"
+    if fetch.get("gspc_failed") or us_move(day) is None:
+        return "S&P500 の終値が取れていません"
+    m = fetch.get("m5", {}).get(day)
+    if not m:
+        return "5分足をまだ取得していません"
+    if m["failed"]:
+        return f"5分足の取得に失敗した銘柄があります：{' '.join(m['failed'])}"
+    if not m["last_bar"] or m["last_bar"] < "15:00":
+        return f"5分足が最後までそろっていません（最後の足 {m['last_bar']}）"
+    if m["watch"] != C.screen(day):
+        return "監視銘柄が日足の更新で変わったので、5分足を取り直します"
+    return None
+
+
+def main() -> None:
+    rebuild = "--rebuild" in sys.argv
+    fetch = C.load_json(C.FETCH_STATUS, {})
+    status = {} if rebuild else C.load_json(STATUS, {})
+    days = pd.DataFrame(columns=DAY_COLS) if rebuild or not DAYS.exists() else pd.read_csv(DAYS, dtype=str)
+    trades = pd.DataFrame(columns=TRADE_COLS) if rebuild or not TRADES.exists() else pd.read_csv(TRADES, dtype=str)
+    now = C.now_jst()
+    today = now.date().isoformat()
+    have = C.daily_dates()
+    new_days, new_trades = [], []
+    for day in C.weekdays(C.START, today):
+        if day in set(days["date"]):
+            continue
+        if day == today and now.strftime("%H:%M") < "15:40":
+            status[day] = {"state": "待ち", "note": "大引け後（15:40以降）に計算します"}
+            continue
+        if day not in have and any(d > day for d in have):
+            status[day] = {"state": "休場", "note": "その日の日足が無いので休場とみなしました"}
+            continue
+        why = ready(day, fetch)
+        if why:
+            status[day] = {"state": "待ち", "note": why}
+            print(f"{day}: 待ち（{why}）")
+            continue
+        us = us_move(day)
+        rule = us <= -0.01
+        watch = fetch["m5"][day]["watch"]
+        g, v = gap_trades(day), vwap_trades(day, watch)
+        new_trades += g + v
+        new_days.append({"date": day, "us_pct": round(us * 100, 2), "rule_day": "取引する日" if rule else "取引しない日（参考）",
+                         "gap_trades": len(g), "gap_wins": sum(x["pnl"] > 0 for x in g), "gap_pnl": sum(x["pnl"] for x in g),
+                         "vwap_trades": len(v), "vwap_wins": sum(x["pnl"] > 0 for x in v), "vwap_pnl": sum(x["pnl"] for x in v),
+                         "vwap_watch": " ".join(watch)})
+        status[day] = {"state": "確定", "note": f"{now:%Y-%m-%d %H:%M} に計算", "first_bar": FIRST_BAR}
+        print(f"{day}: S&P500 {us * 100:+.2f}% / ② {len(g)}件 {sum(x['pnl'] for x in g):+,}円 / ③ {len(v)}件 {sum(x['pnl'] for x in v):+,}円")
+        for x in g + v:
+            print(f"   {x['method'][:1]} {x['symbol']} {x['buy_time']} {x['buy']} → {x['sell_time']} {x['sell']} {x['qty']}株 {x['pnl']:+,} {x['reason']}")
+    if new_days:
+        days = pd.concat([days, pd.DataFrame(new_days)], ignore_index=True)
+        trades = pd.concat([trades, pd.DataFrame(new_trades, columns=TRADE_COLS)], ignore_index=True)
+    days = days.sort_values("date").reset_index(drop=True)
+    for k in ["gap", "vwap"]:
+        days[f"{k}_cum"] = pd.to_numeric(days[f"{k}_pnl"]).cumsum().astype("Int64")
+    trades = trades.sort_values(["date"], kind="stable")
+    days[DAY_COLS].to_csv(DAYS, index=False)
+    trades[TRADE_COLS].to_csv(TRADES, index=False)
+    C.save_json(STATUS, dict(sorted(status.items())))
+
+
+if __name__ == "__main__":
+    main()
