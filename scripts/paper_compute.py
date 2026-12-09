@@ -55,7 +55,7 @@ def gap_trades(day: str) -> list[dict]:
         r = cl - op - tick2(op) - tick2(cl)
         out.append({"date": day, "method": GAP, "symbol": code, "buy_time": "09:00", "buy": op, "sell_time": "15:30",
                     "sell": cl, "qty": sh, "pnl": round(sh * r), "ret_pct": round(r / op * 100, 3),
-                    "reason": f"窓 {gap[code] * 100:+.1f}%・大引けで売り".replace("+", "")})
+                    "reason": f"窓 {round(gap[code] * 100, 2):.1f}%・大引けで売り"})
     return out
 
 
@@ -125,9 +125,12 @@ def ready(day: str, fetch: dict) -> str | None:
 def main() -> None:
     rebuild = "--rebuild" in sys.argv
     fetch = C.load_json(C.FETCH_STATUS, {})
-    status = {} if rebuild else C.load_json(STATUS, {})
-    days = pd.DataFrame(columns=DAY_COLS) if rebuild or not DAYS.exists() else pd.read_csv(DAYS, dtype=str)
-    trades = pd.DataFrame(columns=TRADE_COLS) if rebuild or not TRADES.exists() else pd.read_csv(TRADES, dtype=str)
+    status = {k: v for k, v in C.load_json(STATUS, {}).items() if not rebuild or v.get("state") == "引き継ぎ"}
+    days = pd.read_csv(DAYS, dtype=str) if DAYS.exists() else pd.DataFrame(columns=DAY_COLS)
+    trades = pd.read_csv(TRADES, dtype=str) if TRADES.exists() else pd.DataFrame(columns=TRADE_COLS)
+    if rebuild:     # 計算し直すときも、PC で計算した記録を引き継いだ日（status が「引き継ぎ」）は残す
+        keep = {d for d, v in status.items() if v.get("state") == "引き継ぎ"}
+        days, trades = days[days["date"].isin(keep)], trades[trades["date"].isin(keep)]
     now = C.now_jst()
     today = now.date().isoformat()
     have = C.daily_dates()
