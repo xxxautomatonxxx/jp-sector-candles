@@ -1,5 +1,5 @@
 {
- "run_at": "2026-12-10 13:30",
+ "run_at": "2026-12-10 19:45",
  "daily_failed": [],
  "daily_nodata": [],
  "gspc_failed": false,
@@ -597,8 +597,8 @@
     "3697"
    ],
    "failed": [],
-   "last_bar": "13:17",
-   "fetched_at": "2026-12-10 13:32"
+   "last_bar": "15:24",
+   "fetched_at": "2026-12-10 19:47"
   }
  }
 }
